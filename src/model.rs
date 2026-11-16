@@ -1,0 +1,603 @@
+//! STEP loading.
+//!
+//! Tessellation runs in a child process (`stepview --mesh <file>`), one face at a time, and
+//! streams finished faces back over stdout. The STEP mesher occasionally hangs or explodes in
+//! memory on a single bad surface; with the child process we can simply kill it when it stalls
+//! and keep everything that finished.
+
+use glam::Vec3;
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::ops::Range;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use truck_meshalgo::prelude::*;
+use truck_stepio::r#in::Table;
+use truck_topology::compress::{CompressedEdge, CompressedEdgeIndex, CompressedFace, CompressedShell};
+
+/// Give up on remaining faces if no face has finished for this long.
+const STALL_TIMEOUT: Duration = Duration::from_millis(2500);
+
+#[derive(Clone)]
+pub struct FaceInfo {
+    /// Area-weighted average normal (meaningful for planar faces).
+    pub normal: Vec3,
+    pub centroid: Vec3,
+    pub area: f32,
+    pub planar: bool,
+    pub bmin: Vec3,
+    pub bmax: Vec3,
+    pub tris: Range<usize>,
+}
+
+#[derive(Clone)]
+pub struct EdgeInfo {
+    pub points: Vec<Vec3>,
+    pub length: f32,
+    /// (center, radius, axis) when the edge is a circle or circular arc.
+    pub circle: Option<(Vec3, f32, Vec3)>,
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub tris: Vec<[Vec3; 3]>,
+    pub tri_normals: Vec<[Vec3; 3]>,
+    pub tri_face: Vec<u32>,
+    pub faces: Vec<FaceInfo>,
+    pub edges: Vec<EdgeInfo>,
+    pub vertices: Vec<Vec3>,
+    /// Body (STEP shell) index of each face / edge / vertex.
+    pub face_body: Vec<u32>,
+    pub edge_body: Vec<u32>,
+    pub vertex_body: Vec<u32>,
+    pub num_bodies: usize,
+    pub bmin: Vec3,
+    pub bmax: Vec3,
+    pub total_faces: usize,
+    pub failed_faces: usize,
+    pub complete: bool,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            tris: vec![],
+            tri_normals: vec![],
+            tri_face: vec![],
+            faces: vec![],
+            edges: vec![],
+            vertices: vec![],
+            face_body: vec![],
+            edge_body: vec![],
+            vertex_body: vec![],
+            num_bodies: 0,
+            bmin: Vec3::splat(f32::MAX),
+            bmax: Vec3::splat(f32::MIN),
+            total_faces: 0,
+            failed_faces: 0,
+            complete: false,
+        }
+    }
+    pub fn center(&self) -> Vec3 {
+        (self.bmin + self.bmax) * 0.5
+    }
+    pub fn radius(&self) -> f32 {
+        if self.bmin.x > self.bmax.x {
+            return 1.0;
+        }
+        ((self.bmax - self.bmin).length() * 0.5).max(1e-3)
+    }
+
+    /// `data` is triangles as 3 × (pos xyz, normal xyz).
+    fn add_face(&mut self, body: u32, data: &[f32]) {
+        let face_id = self.faces.len() as u32;
+        let start = self.tris.len();
+        let (mut fmin, mut fmax) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let (mut nsum, mut csum, mut area) = (Vec3::ZERO, Vec3::ZERO, 0.0f32);
+        for t in data.chunks_exact(18) {
+            let v = |i: usize| Vec3::new(t[i], t[i + 1], t[i + 2]);
+            let p = [v(0), v(6), v(12)];
+            let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+            let a = cross.length() * 0.5;
+            if !(a > 0.0) {
+                continue;
+            }
+            let gn = cross / (2.0 * a);
+            let n = [v(3), v(9), v(15)].map(|n| if n.length_squared() > 1e-12 { n.normalize() } else { gn });
+            for q in p {
+                fmin = fmin.min(q);
+                fmax = fmax.max(q);
+            }
+            nsum += cross * 0.5;
+            csum += (p[0] + p[1] + p[2]) / 3.0 * a;
+            area += a;
+            self.tris.push(p);
+            self.tri_normals.push(n);
+            self.tri_face.push(face_id);
+        }
+        let end = self.tris.len();
+        if end == start {
+            self.failed_faces += 1;
+            return;
+        }
+        let normal = nsum.normalize_or(Vec3::Z);
+        let planar = self.tris[start..end].iter().all(|p| {
+            (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero().dot(normal).abs() > 0.9995
+        });
+        self.bmin = self.bmin.min(fmin);
+        self.bmax = self.bmax.max(fmax);
+        self.face_body.push(body);
+        self.num_bodies = self.num_bodies.max(body as usize + 1);
+        self.faces.push(FaceInfo { normal, centroid: csum / area, area, planar, bmin: fmin, bmax: fmax, tris: start..end });
+    }
+
+    fn add_edge(&mut self, body: u32, pts: Vec<Vec3>) {
+        if pts.len() < 2 {
+            return;
+        }
+        self.edge_body.push(body);
+        let length = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let circle = fit_circle(&pts);
+        self.edges.push(EdgeInfo { points: pts, length, circle });
+    }
+}
+
+pub enum LoadEvent {
+    /// Partial (or final, if `complete`) model.
+    Update(Arc<Model>),
+    Error(String),
+}
+
+/// Cancels and kills the worker when dropped.
+pub struct LoadHandle {
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for LoadHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Starts loading `path` in the background. `notify` is called after each event is sent.
+pub fn load_async(path: &Path, tx: Sender<LoadEvent>, notify: impl Fn() + Send + 'static) -> LoadHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c2 = cancel.clone();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let send = |ev| {
+            let _ = tx.send(ev);
+            notify();
+        };
+        if let Err(e) = run_loader(&path, &c2, |m| send(LoadEvent::Update(m))) {
+            send(LoadEvent::Error(e));
+        }
+    });
+    LoadHandle { cancel }
+}
+
+enum Rec {
+    Total(u32, u32),
+    Vertices(u32, Vec<f32>),
+    Face(u32, Vec<f32>),
+    FaceFailed,
+    Edge(u32, Vec<f32>),
+    ShellDone(usize),
+    Error(String),
+    Done,
+}
+
+fn read_rec(r: &mut impl Read) -> Option<Rec> {
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag).ok()?;
+    let mut n = [0u8; 4];
+    r.read_exact(&mut n).ok()?;
+    let n = u32::from_le_bytes(n) as usize;
+    let mut buf = vec![0u8; n];
+    r.read_exact(&mut buf).ok()?;
+    let u32_at = |i: usize| <[u8]>::get(&buf, i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    // body-tagged float payloads: [u32 body][f32...]
+    let body_floats = || {
+        let fl = <[u8]>::get(&buf, 4..).unwrap_or(&[]).chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
+        (u32_at(0), fl)
+    };
+    Some(match tag[0] {
+        b'T' => Rec::Total(u32_at(0), u32_at(4)),
+        b'V' => {
+            let (b, f) = body_floats();
+            Rec::Vertices(b, f)
+        }
+        b'F' => {
+            let (b, f) = body_floats();
+            Rec::Face(b, f)
+        }
+        b'f' => Rec::FaceFailed,
+        b'E' => {
+            let (b, f) = body_floats();
+            Rec::Edge(b, f)
+        }
+        b'R' => Rec::Error(String::from_utf8_lossy(&buf).into_owned()),
+        b'D' => Rec::Done,
+        b'S' => Rec::ShellDone(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize),
+        _ => return None,
+    })
+}
+
+enum Outcome {
+    Done,
+    Stalled,
+    Cancelled,
+}
+
+/// Runs one worker process, feeding records into `m`.
+fn run_worker(
+    path: &Path,
+    per_face_arg: Option<&[usize]>,
+    m: &mut Model,
+    done_shells: &mut Vec<usize>,
+    cancel: &AtomicBool,
+    update: &mut impl FnMut(Arc<Model>),
+    first_sent: &mut bool,
+) -> Result<Outcome, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--mesh").arg(path);
+    if let Some(skip) = per_face_arg {
+        let list: Vec<String> = skip.iter().map(|i| i.to_string()).collect();
+        cmd.arg("--per-face").arg(format!(",{}", list.join(",")));
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start mesh worker: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let (rtx, rrx) = channel();
+    std::thread::spawn(move || {
+        let mut r = BufReader::with_capacity(1 << 20, stdout);
+        while let Some(rec) = read_rec(&mut r) {
+            if rtx.send(rec).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut last_progress = Instant::now();
+    let mut meshing = false;
+    let mut last_send = Instant::now();
+    let mut dirty = false;
+    let result = loop {
+        if cancel.load(Ordering::Relaxed) {
+            break Ok(Outcome::Cancelled);
+        }
+        match rrx.recv_timeout(Duration::from_millis(50)) {
+            Ok(rec) => {
+                last_progress = Instant::now();
+                match rec {
+                    Rec::Total(n, bodies) => {
+                        m.total_faces = n as usize;
+                        m.num_bodies = m.num_bodies.max(bodies as usize);
+                        meshing = true;
+                    }
+                    Rec::Vertices(b, v) => {
+                        for c in v.chunks_exact(3) {
+                            m.vertices.push(Vec3::new(c[0], c[1], c[2]));
+                            m.vertex_body.push(b);
+                        }
+                    }
+                    Rec::Face(b, d) => {
+                        m.add_face(b, &d);
+                        dirty = true;
+                    }
+                    Rec::FaceFailed => m.failed_faces += 1,
+                    Rec::ShellDone(i) => done_shells.push(i),
+                    Rec::Edge(b, d) => {
+                        m.add_edge(b, d.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect());
+                        dirty = true;
+                    }
+                    Rec::Error(e) => break Err(e),
+                    Rec::Done => break Ok(Outcome::Done),
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if meshing && last_progress.elapsed() > STALL_TIMEOUT {
+                    break Ok(Outcome::Stalled);
+                }
+            }
+            // Worker crashed or exited early.
+            Err(RecvTimeoutError::Disconnected) => break Ok(Outcome::Stalled),
+        }
+        // Stream partial results: quickly at first, then at a relaxed pace.
+        let interval = if *first_sent { 400 } else { 100 };
+        if dirty && !m.faces.is_empty() && last_send.elapsed() > Duration::from_millis(interval) {
+            update(Arc::new(m.clone()));
+            *first_sent = true;
+            dirty = false;
+            last_send = Instant::now();
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn run_loader(path: &Path, cancel: &AtomicBool, mut update: impl FnMut(Arc<Model>)) -> Result<(), String> {
+    let mut m = Model::new();
+    let mut done_shells = vec![];
+    let mut first_sent = false;
+    // Pass 1: whole shells (best quality). Pass 2, only if pass 1 stalls or crashes:
+    // face-by-face for the shells that did not finish, abandoning faces that hang.
+    let outcome = run_worker(path, None, &mut m, &mut done_shells, cancel, &mut update, &mut first_sent)?;
+    if let Outcome::Cancelled = outcome {
+        return Ok(());
+    }
+    if let Outcome::Stalled = outcome {
+        let mut arg = done_shells.clone();
+        if !m.edges.is_empty() {
+            arg.push(usize::MAX); // marker: edges already received
+        }
+        let o = run_worker(path, Some(&arg), &mut m, &mut done_shells, cancel, &mut update, &mut first_sent)?;
+        if let Outcome::Cancelled = o {
+            return Ok(());
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if m.faces.is_empty() {
+        return Err("No displayable geometry found in this file.".into());
+    }
+    m.failed_faces = m.total_faces.saturating_sub(m.faces.len());
+    m.complete = true;
+    update(Arc::new(m));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worker process side.
+
+
+/// Builds a shell that contains only face `fi` (with its edges and vertices remapped).
+fn face_shell<C: Clone, S: Clone>(sh: &CompressedShell<Point3, C, S>, fi: usize) -> Option<CompressedShell<Point3, C, S>> {
+    let f = &sh.faces[fi];
+    let mut emap: HashMap<usize, usize> = HashMap::new();
+    let mut vmap: HashMap<usize, usize> = HashMap::new();
+    let (mut edges, mut verts) = (vec![], vec![]);
+    let mut boundaries = vec![];
+    for wire in &f.boundaries {
+        let mut w = vec![];
+        for ei in wire {
+            let ni = match emap.get(&ei.index) {
+                Some(&i) => i,
+                None => {
+                    let e = sh.edges.get(ei.index)?;
+                    let mut vm = |v: usize| -> Option<usize> {
+                        Some(match vmap.get(&v) {
+                            Some(&i) => i,
+                            None => {
+                                verts.push(sh.vertices.get(v)?);
+                                vmap.insert(v, verts.len() - 1);
+                                verts.len() - 1
+                            }
+                        })
+                    };
+                    let vs = (vm(e.vertices.0)?, vm(e.vertices.1)?);
+                    edges.push(CompressedEdge { vertices: vs, curve: e.curve.clone() });
+                    emap.insert(ei.index, edges.len() - 1);
+                    edges.len() - 1
+                }
+            };
+            w.push(CompressedEdgeIndex { index: ni, orientation: ei.orientation });
+        }
+        boundaries.push(w);
+    }
+    Some(CompressedShell {
+        vertices: verts,
+        edges,
+        faces: vec![CompressedFace { boundaries, orientation: f.orientation, surface: f.surface.clone() }],
+    })
+}
+
+fn f(p: Point3) -> [f32; 3] {
+    [p.x as f32, p.y as f32, p.z as f32]
+}
+
+/// Entry point for `stepview --mesh <file>`. Streams records to stdout.
+pub fn worker_main(path: &Path, per_face: Option<&str>) {
+    // per_face: comma list of shell indices to skip; usize::MAX means "skip edges".
+    let skip: Option<Vec<usize>> = per_face.map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+    let skip_edges = skip.as_ref().is_some_and(|s| s.contains(&usize::MAX));
+    use rayon::prelude::*;
+    let out = Mutex::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout()));
+    let emit = |tag: u8, payload: &[u8]| {
+        let mut o = out.lock().unwrap();
+        let ok = o.write_all(&[tag]).is_ok()
+            && o.write_all(&(payload.len() as u32).to_le_bytes()).is_ok()
+            && o.write_all(payload).is_ok()
+            && o.flush().is_ok();
+        if !ok {
+            std::process::exit(0); // parent went away
+        }
+    };
+    let emit_f32 = |tag: u8, body: usize, v: &[f32]| {
+        let mut bytes: Vec<u8> = Vec::with_capacity(4 + v.len() * 4);
+        bytes.extend_from_slice(&(body as u32).to_le_bytes());
+        bytes.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+        emit(tag, &bytes);
+    };
+
+    let text = match std::fs::read(path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => return emit(b'R', format!("Could not read file: {e}").as_bytes()),
+    };
+    let Some(table) = Table::from_step(&text) else {
+        return emit(b'R', b"Not a valid STEP (ISO 10303-21) file.");
+    };
+    drop(text);
+    let mut keys: Vec<_> = table.shell.keys().copied().collect();
+    keys.sort();
+    let shells: Vec<_> = keys.iter().filter_map(|k| table.to_compressed_shell(&table.shell[k]).ok()).collect();
+    drop(table);
+    if shells.is_empty() {
+        return emit(b'R', b"No solid/shell geometry found in this STEP file.");
+    }
+
+    let total: usize = shells.iter().map(|s| s.faces.len()).sum();
+    let mut t = (total as u32).to_le_bytes().to_vec();
+    t.extend_from_slice(&(shells.len() as u32).to_le_bytes());
+    emit(b'T', &t);
+
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for (si, s) in shells.iter().enumerate() {
+        let mut verts = vec![];
+        for p in &s.vertices {
+            verts.extend_from_slice(&f(*p));
+            for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[i] = lo[i].min(c);
+                hi[i] = hi[i].max(c);
+            }
+        }
+        // Pass 2 (skip_edges) already has vertices from pass 1.
+        if !skip_edges {
+            emit_f32(b'V', si, &verts);
+        }
+    }
+    let diag = if lo[0] <= hi[0] {
+        ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt()
+    } else {
+        100.0
+    };
+    // Coarse on purpose: fast loading matters more than perfect curvature.
+    let factor = std::env::var("STEPVIEW_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.002);
+    let tol = (diag * factor).max(1e-3);
+
+    for (si, s) in shells.iter().enumerate().filter(|_| !skip_edges) {
+        s.edges.par_iter().for_each(|e| {
+            let pts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                PolylineCurve::from_curve(&e.curve, e.curve.range_tuple(), tol * 0.25)
+            }));
+            if let Ok(pl) = pts {
+                let v: Vec<f32> = pl.0.iter().flat_map(|p| f(*p)).collect();
+                emit_f32(b'E', si, &v);
+            }
+        });
+    }
+    let tess_face = |sh: &CompressedShell<Point3, _, _>, fi: usize| -> Option<Vec<f32>> {
+        let sub = face_shell(sh, fi)?;
+        let meshed = sub.robust_triangulation(tol);
+        Some(mesh_data(&meshed.faces.into_iter().next()?.surface?))
+    };
+    let try_face = |si: usize, sh, fi| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tess_face(sh, fi))) {
+        Ok(Some(d)) if !d.is_empty() => emit_f32(b'F', si, &d),
+        _ => emit(b'f', &[]),
+    };
+    match &skip {
+        None => {
+            shells.par_iter().enumerate().for_each(|(si, sh)| {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sh.robust_triangulation(tol)));
+                match res {
+                    Ok(meshed) => {
+                        for (fi, face) in meshed.faces.iter().enumerate() {
+                            if std::env::var("STEPVIEW_DEBUG").is_ok() {
+                                debug_face(si, fi, sh, &meshed, face);
+                            }
+                            match face.surface.as_ref().map(mesh_data) {
+                                Some(d) if !d.is_empty() => emit_f32(b'F', si, &d),
+                                // Retry a failed face on its own before giving up.
+                                _ => try_face(si, sh, fi),
+                            }
+                        }
+                    }
+                    Err(_) => (0..sh.faces.len()).for_each(|fi| try_face(si, sh, fi)),
+                }
+                emit(b'S', &(si as u32).to_le_bytes());
+            });
+        }
+        Some(skip) => {
+            let jobs: Vec<(usize, usize)> = shells
+                .iter()
+                .enumerate()
+                .filter(|(si, _)| !skip.contains(si))
+                .flat_map(|(si, s)| (0..s.faces.len()).map(move |fi| (si, fi)))
+                .collect();
+            jobs.par_iter().for_each(|&(si, fi)| try_face(si, &shells[si], fi));
+        }
+    }
+    emit(b'D', &[]);
+}
+
+fn mesh_data(mesh: &PolygonMesh) -> Vec<f32> {
+    let (pos, nor) = (mesh.positions(), mesh.normals());
+    let mut data = Vec::with_capacity(mesh.faces().len() * 18);
+    for tri in mesh.faces().triangle_iter() {
+        for v in tri {
+            data.extend_from_slice(&f(pos[v.pos]));
+            let n = v.nor.map_or([0.0; 3], |i| [nor[i].x as f32, nor[i].y as f32, nor[i].z as f32]);
+            data.extend_from_slice(&n);
+        }
+    }
+    data
+}
+
+/// Detects whether a polyline is a circle/arc; returns (center, radius, axis).
+fn fit_circle(pts: &[Vec3]) -> Option<(Vec3, f32, Vec3)> {
+    let n = pts.len();
+    if n < 5 {
+        return None;
+    }
+    let closed = pts[0].distance(pts[n - 1]) < 1e-6 * (1.0 + pts[0].length());
+    let (a, b, c) = if closed { (pts[0], pts[n / 3], pts[2 * n / 3]) } else { (pts[0], pts[n / 2], pts[n - 1]) };
+    let (ab, ac) = (b - a, c - a);
+    let axb = ab.cross(ac);
+    let l2 = axb.length_squared();
+    if l2 < 1e-12 {
+        return None;
+    }
+    let center = a + (ac.length_squared() * axb.cross(ab) + ab.length_squared() * ac.cross(axb)) / (2.0 * l2);
+    let r = center.distance(a);
+    let axis = axb.normalize();
+    let tol = r * 2e-3 + 1e-4;
+    let ok = pts.iter().all(|p| (p.distance(center) - r).abs() < tol && (*p - center).dot(axis).abs() < tol);
+    ok.then_some((center, r, axis))
+}
+
+/// Debug: report faces whose mesh extends beyond the bounding box of their boundary edges.
+fn debug_face<C, S: std::fmt::Debug>(
+    si: usize,
+    fi: usize,
+    sh: &CompressedShell<Point3, C, S>,
+    meshed: &CompressedShell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>,
+    face: &CompressedFace<Option<PolygonMesh>>,
+) {
+    let Some(mesh) = &face.surface else { return };
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for w in &face.boundaries {
+        for ei in w {
+            for p in &meshed.edges[ei.index].curve.0 {
+                for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+        }
+    }
+    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+    let mut worst = 0.0f64;
+    for p in mesh.positions() {
+        for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            worst = worst.max(lo[i] - c).max(c - hi[i]);
+        }
+    }
+    // Curved faces can legitimately bulge past their edges (e.g. a full cylinder side), so
+    // only flag large overshoots.
+    if worst > 0.03 * diag.max(1e-6) && worst > 0.05 {
+        let kind = format!("{:?}", sh.faces[fi].surface);
+        let kind: String = kind.chars().take(40).collect();
+        eprintln!("shell {si} face {fi}: mesh overshoots boundary by {worst:.2} mm (boundary size {diag:.2}) surface {kind}");
+    }
+}
