@@ -138,7 +138,7 @@ impl App {
             self.hover = None;
             self.clear_selection();
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — StepView")));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} — StepDaddy")));
             self.path = Some(path);
         }
         if refit {
@@ -612,7 +612,7 @@ impl App {
             (None, Tool::Measure) => ("Measure".into(), vec![], "Click a corner, circle center, edge or face (Ctrl+click: point on face)"),
             (None, Tool::Orient) => ("Normal to face".into(), vec![], "Click a face to look at it head-on"),
         };
-        egui::Area::new(egui::Id::unique("stepview-info"))
+        egui::Area::new(egui::Id::unique("stepdaddy-info"))
             .fixed_pos(rect.left_top() + Vec2::new(12.0, 12.0))
             .interactable(false)
             .show(ctx, |ui| {
@@ -647,7 +647,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
-    // Headless diagnostics: stepview --check file.step [...]
+    // Headless diagnostics: stepdaddy --check file.step [...]
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "--mesh") {
         if let Some(p) = args.get(2) {
@@ -694,7 +694,7 @@ fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| Path::new(p).exists());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("StepView")
+            .with_title("StepDaddy")
             .with_inner_size([1280.0, 820.0])
             .with_drag_and_drop(true)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
@@ -702,5 +702,5 @@ fn main() -> eframe::Result {
         multisampling: 4,
         ..Default::default()
     };
-    eframe::run_native("StepView", options, Box::new(move |cc| Ok(Box::new(App::new(cc, path)))))
+    eframe::run_native("StepDaddy", options, Box::new(move |cc| Ok(Box::new(App::new(cc, path)))))
 }

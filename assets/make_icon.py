@@ -1,4 +1,4 @@
-"""Generates the StepView app icon (isometric cube) as icon.png and icon.ico.
+"""Generates the StepDaddy app icon (isometric cube) as icon.png and icon.ico.
 
 Run:  python assets/make_icon.py
 """

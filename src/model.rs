@@ -1,6 +1,6 @@
 //! STEP loading.
 //!
-//! Tessellation runs in a child process (`stepview --mesh <file>`), one face at a time, and
+//! Tessellation runs in a child process (`stepdaddy --mesh <file>`), one face at a time, and
 //! streams finished faces back over stdout. The STEP mesher occasionally hangs or explodes in
 //! memory on a single bad surface; with the child process we can simply kill it when it stalls
 //! and keep everything that finished.
@@ -407,7 +407,7 @@ fn f(p: Point3) -> [f32; 3] {
     [p.x as f32, p.y as f32, p.z as f32]
 }
 
-/// Entry point for `stepview --mesh <file>`. Streams records to stdout.
+/// Entry point for `stepdaddy --mesh <file>`. Streams records to stdout.
 pub fn worker_main(path: &Path, per_face: Option<&str>) {
     // per_face: comma list of shell indices to skip; usize::MAX means "skip edges".
     let skip: Option<Vec<usize>> = per_face.map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
@@ -473,7 +473,7 @@ pub fn worker_main(path: &Path, per_face: Option<&str>) {
         100.0
     };
     // Coarse on purpose: fast loading matters more than perfect curvature.
-    let factor = std::env::var("STEPVIEW_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.002);
+    let factor = std::env::var("STEPDADDY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.002);
     let tol = (diag * factor).max(1e-3);
 
     for (si, s) in shells.iter().enumerate().filter(|_| !skip_edges) {
@@ -503,7 +503,7 @@ pub fn worker_main(path: &Path, per_face: Option<&str>) {
                 match res {
                     Ok(meshed) => {
                         for (fi, face) in meshed.faces.iter().enumerate() {
-                            if std::env::var("STEPVIEW_DEBUG").is_ok() {
+                            if std::env::var("STEPDADDY_DEBUG").is_ok() {
                                 debug_face(si, fi, sh, &meshed, face);
                             }
                             match face.surface.as_ref().map(mesh_data) {
