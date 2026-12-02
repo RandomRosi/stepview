@@ -2448,6 +2448,7 @@ dependencies = [
  "glam",
  "rayon",
  "rfd",
+ "spade",
  "truck-meshalgo",
  "truck-polymesh",
  "truck-stepio",

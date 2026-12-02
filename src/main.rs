@@ -3,6 +3,7 @@
 mod camera;
 mod measure;
 mod model;
+mod tess;
 mod pick;
 mod render;
 mod viewcube;
@@ -651,8 +652,7 @@ fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == "--mesh") {
         if let Some(p) = args.get(2) {
-            let per_face = args.get(3).filter(|a| *a == "--per-face").and(args.get(4));
-            model::worker_main(Path::new(p), per_face.and_then(|s| s.to_str()));
+            model::worker_main(Path::new(p), args.get(3).is_some_and(|a| a == "--resume"));
         }
         return Ok(());
     }

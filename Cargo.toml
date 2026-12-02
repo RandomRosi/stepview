@@ -12,6 +12,7 @@ truck-meshalgo = "0.4"
 truck-polymesh = "0.6"
 truck-stepio = "0.3"
 truck-topology = "0.6"
+spade = "2.15"
 
 [profile.release]
 opt-level = 3
