@@ -8,7 +8,7 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 glam = "0.30"
 rfd = "0.18"
 rayon = "1"
-truck-meshalgo = "0.4"
+truck-meshalgo = { version = "0.4", default-features = false, features = ["analyzers", "filters", "tessellation"] }
 truck-polymesh = "0.6"
 truck-stepio = "0.3"
 truck-topology = "0.6"
